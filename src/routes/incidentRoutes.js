@@ -3,13 +3,14 @@ import { listIncidents } from '../services/incidentService.js';
 
 const router = Router();
 
-const routerInstance = Router();
-routerInstance.get('/', async (_req, res, next) => {
+router.get('/', async (_req, res, next) => {
   try {
-    res.json({ incidents: await listIncidents() });
+    const incidents = await listIncidents();
+
+    res.json({ incidents });
   } catch (error) {
     next(error);
   }
 });
 
-export default routerInstance;
+export default router;

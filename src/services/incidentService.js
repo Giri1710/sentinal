@@ -20,6 +20,24 @@ export async function findSimilarIncidents(service, type, limit = 5) {
     .reverse();
 }
 
+export async function findActiveIncident(service, type) {
+  if (mongoose.connection.readyState === 1) {
+    return Incident.findOne({
+      service,
+      type,
+      status: { $nin: inactiveStatuses }
+    })
+      .sort({ createdAt: -1 })
+      .lean();
+  }
+
+  return demoStore.find(item =>
+    item.service === service &&
+    item.type === type &&
+    !inactiveStatuses.includes(item.status)
+  ) ?? null;
+}
+
 export async function saveIncident(data) {
   const incidentId = `INC-${randomUUID()
     .slice(0, 8)

@@ -1,3 +1,4 @@
+
 const ALLOWED_ACTIONS = [
   'inspect_service',
   'restart_service',
@@ -20,12 +21,12 @@ export function recommendRecovery(incident) {
       'Critical severity detected. Human investigation is required before recovery.';
   }
 
-  // Rule 2: Unavailable services need investigation first.
+  // Rule 2: Unavailable services require inspection first.
   else if (type === 'service_unavailable') {
     recommendedAction = 'inspect_service';
 
     rationale =
-      'The service health check failed. Inspect service health and dependencies before selecting a recovery action.';
+      'The service health check failed. Inspect service health and dependencies before selecting recovery.';
   }
 
   // Rule 3: High CPU may justify a controlled restart recommendation.
@@ -68,9 +69,10 @@ export function recommendRecovery(incident) {
       `No specific automated recovery rule matched incident type '${type}'. Manual inspection is recommended.`;
   }
 
-  // Final allowlist validation.
+  // Validate action against the allowlist.
   if (!ALLOWED_ACTIONS.includes(recommendedAction)) {
     recommendedAction = 'human_investigation';
+    rationale = 'Invalid recovery action. Human investigation is required.';
   }
 
   return {
