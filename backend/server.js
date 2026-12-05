@@ -1,0 +1,17 @@
+require('dotenv').config();
+const app = require('./app');
+const connectDB = require('./config/db');
+
+const PORT = process.env.PORT || 3000;
+
+async function start() {
+  try {
+    await connectDB();
+    app.listen(PORT, () => console.log(`SENTINEL X Member 2 API running on port ${PORT}`));
+  } catch (error) {
+    console.error('Startup failed:', error.message);
+    process.exit(1);
+  }
+}
+
+start();
