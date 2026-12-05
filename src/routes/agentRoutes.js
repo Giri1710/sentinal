@@ -1,11 +1,10 @@
-
-import { Router } from 'express';
+﻿import { Router } from 'express';
 import { z } from 'zod';
+import { authenticate } from '../middleware/authenticate.js';
 import { processSnapshot } from '../services/incidentPipeline.js';
 
 const router = Router();
 
-// Manual simulation schema
 const demoSchema = z.object({
   service: z.string().min(1).max(100).default('notification-service'),
   cpu: z.number().min(0).max(100),
@@ -14,12 +13,13 @@ const demoSchema = z.object({
   availability: z.number().int().min(0).max(1).default(1)
 });
 
-// Actual host monitoring schema
 const monitorSchema = z.object({
   service: z.string().min(1).max(100).default('sentinel-api')
 });
 
-// Existing demo endpoint
+// All agent API endpoints require authentication.
+router.use(authenticate);
+
 router.post('/run-demo', async (req, res, next) => {
   try {
     const parsed = demoSchema.safeParse(req.body);
@@ -33,13 +33,11 @@ router.post('/run-demo', async (req, res, next) => {
 
     const result = await processSnapshot(parsed.data);
     return res.status(200).json(result);
-
   } catch (error) {
     next(error);
   }
 });
 
-// New actual host monitoring endpoint
 router.post('/monitor', async (req, res, next) => {
   try {
     const parsed = monitorSchema.safeParse(req.body ?? {});
@@ -53,7 +51,6 @@ router.post('/monitor', async (req, res, next) => {
 
     const result = await processSnapshot(parsed.data);
     return res.status(200).json(result);
-
   } catch (error) {
     next(error);
   }

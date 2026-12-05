@@ -1,8 +1,10 @@
-
-import { collectSnapshot } from '../agents/monitoringAgent.js';
+﻿import { collectSnapshot } from '../agents/monitoringAgent.js';
 import { detectAnomaly } from '../agents/detectionAgent.js';
 import { investigateIncident } from '../agents/investigationAgent.js';
 import { recommendRecovery } from '../agents/decisionAgent.js';
+
+import { evaluateRisk } from '../security/trustScore.js';
+import { assessBlastRadius } from '../recovery/blastRadius.js';
 
 import {
   saveIncident,
@@ -22,7 +24,6 @@ export async function processSnapshot(input) {
     };
   }
 
-  // Check whether this incident is already active.
   const existingIncident = await findActiveIncident(
     detected.service,
     detected.type
@@ -49,18 +50,62 @@ export async function processSnapshot(input) {
     detected.type
   );
 
-  // Investigate only new incidents.
   const investigation = await investigateIncident(detected);
 
-  const decision = recommendRecovery({
+  const recoveryRecommendation = recommendRecovery({
     ...detected,
     ...investigation
   });
 
+  const blastAssessment = assessBlastRadius(detected.service);
+
+  const riskAssessment = evaluateRisk({
+    service: detected.service,
+    serviceKnown: blastAssessment.knownService,
+    severity: detected.severity,
+    recommendedAction: recoveryRecommendation.recommendedAction,
+    serviceCriticality: 50,
+    blastRadius: blastAssessment.blastRadius,
+    dataLossPotential: 0,
+    reversibility: 50
+  });
+
+  const executionAuthorized =
+    riskAssessment.decision === 'AUTO_EXECUTE' &&
+    recoveryRecommendation.recommendedAction === 'restart_service' &&
+    blastAssessment.knownService &&
+    blastAssessment.safeForDemoRestart;
+
   const incident = await saveIncident({
     ...detected,
     ...investigation,
-    ...decision,
+    ...recoveryRecommendation,
+
+    riskScore: riskAssessment.riskScore,
+    riskLevel: riskAssessment.riskLevel,
+    decision: riskAssessment.decision,
+    approvalRequired: riskAssessment.approvalRequired,
+    blocked: riskAssessment.blocked,
+    riskReasons: riskAssessment.reasons,
+    riskFactors: riskAssessment.factors,
+
+    blastRadius: blastAssessment.blastRadius,
+    affectedServices: blastAssessment.affectedServices,
+
+    executionAuthorized,
+
+    evaluatedAt: new Date(),
+
+    approvalStatus: riskAssessment.approvalRequired
+      ? 'pending'
+      : 'not_required',
+
+    recoveryStatus: riskAssessment.blocked
+      ? 'blocked'
+      : riskAssessment.approvalRequired
+        ? 'pending_approval'
+        : 'not_started',
+
     status: 'investigated'
   });
 
@@ -68,6 +113,8 @@ export async function processSnapshot(input) {
     detected: true,
     duplicate: false,
     snapshot,
-    incident
+    incident,
+    riskAssessment,
+    blastAssessment
   };
 }

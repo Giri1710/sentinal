@@ -1,3 +1,4 @@
+﻿
 import express from 'express';
 import cors from 'cors';
 
@@ -8,6 +9,9 @@ import healthRoutes from './routes/healthRoutes.js';
 import metricsRoutes from './routes/metricsRoutes.js';
 import incidentRoutes from './routes/incidentRoutes.js';
 import agentRoutes from './routes/agentRoutes.js';
+import authRoutes from './routes/authRoutes.js';
+import adminRoutes from './routes/adminRoutes.js';
+import recoveryRoutes from './routes/recoveryRoutes.js';
 
 import {
   startMonitoringScheduler,
@@ -22,7 +26,7 @@ app.use(express.json({ limit: '100kb' }));
 app.get('/', (_req, res) => {
   res.json({
     name: 'SENTINEL X',
-    module: 'Member 1 - AI & Operations',
+    module: 'AI, Operations and Recovery',
     status: 'running'
   });
 });
@@ -31,6 +35,9 @@ app.use('/api/health', healthRoutes);
 app.use('/api/metrics', metricsRoutes);
 app.use('/api/incidents', incidentRoutes);
 app.use('/api/agents', agentRoutes);
+app.use('/api/auth', authRoutes);
+app.use('/api/admin', adminRoutes);
+app.use('/api/recovery', recoveryRoutes);
 
 app.use((req, res) => {
   res.status(404).json({
@@ -40,15 +47,29 @@ app.use((req, res) => {
 });
 
 app.use((error, _req, res, _next) => {
+  if (error instanceof SyntaxError && error.status === 400 && 'body' in error) {
+    return res.status(400).json({
+      message: 'Invalid JSON request body'
+    });
+  }
+
+  if (error.name === 'ZodError') {
+    return res.status(400).json({
+      message: 'Invalid request data',
+      errors: error.issues
+    });
+  }
+
   console.error('[api-error]', error);
-  res.status(500).json({
+
+  return res.status(500).json({
     error: 'Internal server error'
   });
 });
 
 const server = app.listen(env.PORT, async () => {
   console.log(
-    `[server] SENTINEL X Member 1 API running at http://localhost:${env.PORT}`
+    `[server] SENTINEL X API running at http://localhost:${env.PORT}`
   );
 
   try {
@@ -58,10 +79,12 @@ const server = app.listen(env.PORT, async () => {
       '[database] Could not connect to MongoDB:',
       error.message
     );
-    console.error('[database] Server remains available in demo mode.');
+
+    console.error(
+      '[database] Server remains available in demo mode.'
+    );
   }
 
-  // Start automatic monitoring after the server starts listening.
   startMonitoringScheduler(10000);
 });
 

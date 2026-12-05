@@ -4,7 +4,20 @@ import { Incident } from '../models/Incident.js';
 
 const demoStore = [];
 
-const inactiveStatuses = ['resolved', 'closed'];
+const inactiveStatuses = [
+  'resolved',
+  'closed',
+  'recovery_simulated'
+];
+
+const inactiveRecoveryStatuses = ['completed'];
+
+function isInactive(item) {
+  return (
+    inactiveStatuses.includes(item.status) ||
+    inactiveRecoveryStatuses.includes(item.recoveryStatus)
+  );
+}
 
 export async function findSimilarIncidents(service, type, limit = 5) {
   if (mongoose.connection.readyState === 1) {
@@ -25,7 +38,8 @@ export async function findActiveIncident(service, type) {
     return Incident.findOne({
       service,
       type,
-      status: { $nin: inactiveStatuses }
+      status: { $nin: inactiveStatuses },
+      recoveryStatus: { $nin: inactiveRecoveryStatuses }
     })
       .sort({ createdAt: -1 })
       .lean();
@@ -34,7 +48,7 @@ export async function findActiveIncident(service, type) {
   return demoStore.find(item =>
     item.service === service &&
     item.type === type &&
-    !inactiveStatuses.includes(item.status)
+    !isInactive(item)
   ) ?? null;
 }
 
@@ -43,15 +57,15 @@ export async function saveIncident(data) {
     .slice(0, 8)
     .toUpperCase()}`;
 
-  // Do not overwrite the lifecycle status of an existing incident.
   const { status, ...updateData } = data;
 
   if (mongoose.connection.readyState === 1) {
-    const incident = await Incident.findOneAndUpdate(
+    return Incident.findOneAndUpdate(
       {
         service: data.service,
         type: data.type,
-        status: { $nin: inactiveStatuses }
+        status: { $nin: inactiveStatuses },
+        recoveryStatus: { $nin: inactiveRecoveryStatuses }
       },
       {
         $set: updateData,
@@ -67,15 +81,12 @@ export async function saveIncident(data) {
         setDefaultsOnInsert: true
       }
     );
-
-    return incident;
   }
 
-  // Demo-mode duplicate prevention.
   const existingIndex = demoStore.findIndex(item =>
     item.service === data.service &&
     item.type === data.type &&
-    !inactiveStatuses.includes(item.status)
+    !isInactive(item)
   );
 
   if (existingIndex !== -1) {
