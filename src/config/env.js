@@ -12,6 +12,9 @@ const envSchema = z.object({
     .positive()
     .default(5000),
 
+    FRONTEND_ORIGINS: z.string()
+  .default('http://localhost:5173'),
+
   MONGODB_URI: z.string()
     .optional()
     .default(''),

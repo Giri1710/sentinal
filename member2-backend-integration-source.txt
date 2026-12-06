@@ -1,0 +1,514 @@
+MEMBER 2 BACKEND INTEGRATION SOURCE
+
+========== backend/security/trustScore.js ==========
+const ACTION_DANGER = {
+  retry_operation: 10,
+  restart_service: 20,
+  scale_service: 35,
+  isolate_service: 55,
+  restore_database: 90
+};
+
+const HARD_BLOCKED = new Set([
+  'delete_database',
+  'disable_authentication',
+  'disable_security',
+  'run_shell_command',
+  'execute_command'
+]);
+
+const numberInRange = (value, fallback = 0) => {
+  const n = Number(value);
+  return Number.isFinite(n) ? Math.min(100, Math.max(0, n)) : fallback;
+};
+
+function evaluateRisk(incident) {
+  const action = incident.recommendedAction;
+  const blocked = !ACTION_DANGER.hasOwnProperty(action) || HARD_BLOCKED.has(action);
+  const D = ACTION_DANGER[action] ?? 100;
+  const C = numberInRange(incident.serviceCriticality, 50);
+  const B = numberInRange(incident.blastRadius, 50);
+  const L = numberInRange(incident.dataLossPotential, 0);
+  const V = numberInRange(incident.reversibility, 50);
+
+  const riskScore = Math.round((0.30 * D + 0.25 * C + 0.20 * B + 0.15 * L + 0.10 * V) * 100) / 100;
+  let decision = riskScore < 30 ? 'AUTO_EXECUTE' : riskScore < 60 ? 'GUARDED_AUTO' : 'HUMAN_APPROVAL';
+  const reasons = [];
+
+  if (blocked) {
+    decision = 'BLOCK';
+    reasons.push('Action is unknown or prohibited by the recovery allowlist');
+  }
+  if (incident.severity === 'critical' && decision === 'AUTO_EXECUTE') {
+    decision = 'HUMAN_APPROVAL';
+    reasons.push('Critical-severity incidents require human review');
+  }
+
+  return {
+    incidentId: incident.incidentId,
+    riskScore,
+    riskLevel: riskScore < 30 ? 'low' : riskScore < 60 ? 'medium' : 'high',
+    decision,
+    approvalRequired: decision === 'HUMAN_APPROVAL',
+    blocked,
+    reasons,
+    factors: { actionDanger: D, serviceCriticality: C, blastRadius: B, dataLossPotential: L, reversibility: V }
+  };
+}
+
+module.exports = { evaluateRisk, ACTION_DANGER, HARD_BLOCKED };
+
+========== backend/recovery/recoveryEngine.js ==========
+
+const ALLOWED_ACTIONS = new Set([
+  'retry_operation',
+  'restart_service',
+  'restart',
+  'scale_service'
+]);
+
+async function executeRecovery({ recommendedAction, target, riskDecision }) {
+  if (!ALLOWED_ACTIONS.has(recommendedAction)) {
+    throw new Error('Action is not allowlisted for automatic execution');
+  }
+
+  if (!target || typeof target !== 'string') {
+    throw new Error('A valid target is required');
+  }
+
+  if (!['AUTO_EXECUTE', 'GUARDED_AUTO'].includes(riskDecision)) {
+    throw new Error('Recovery policy does not permit automatic execution');
+  }
+
+  // Safe hackathon prototype: simulate the action instead of running shell commands.
+  return {
+    executed: true,
+    simulated: true,
+    action: recommendedAction,
+    target,
+    message: `Simulated ${recommendedAction} for ${target}`,
+    completedAt: new Date().toISOString()
+  };
+}
+
+module.exports = { executeRecovery, ALLOWED_ACTIONS };
+
+========== backend/recovery/blastRadius.js ==========
+// Demo dependency graph. Extend this with the team's agreed service map.
+const dependencies = {
+  'api-gateway': ['auth-service', 'payment-service', 'notification-service'],
+  'payment-service': ['auth-service'],
+  'notification-service': [],
+  'auth-service': []
+};
+
+function getAffectedServices(service) {
+  const affected = new Set();
+  for (const [dependent, deps] of Object.entries(dependencies)) {
+    if (deps.includes(service)) affected.add(dependent);
+  }
+  return [...affected];
+}
+
+function assessBlastRadius(service) {
+  const affectedServices = getAffectedServices(service);
+  return {
+    service,
+    affectedServices,
+    blastRadius: Math.min(100, affectedServices.length * 20),
+    safeForDemoRestart: affectedServices.length <= 1
+  };
+}
+
+module.exports = { assessBlastRadius, dependencies };
+
+========== backend/recovery/verification.js ==========
+async function verifyRecovery(executionResult) {
+  // Replace with a real health-check adapter after the demo environment is agreed.
+  return {
+    verified: Boolean(executionResult && executionResult.executed),
+    serviceHealthy: Boolean(executionResult && executionResult.executed),
+    checkedAt: new Date().toISOString(),
+    note: 'Prototype verification: execution simulation completed'
+  };
+}
+
+module.exports = { verifyRecovery };
+
+========== backend/models/Approval.js ==========
+const mongoose = require('mongoose');
+
+const approvalSchema = new mongoose.Schema({
+  incidentId: { type: String, required: true },
+  action: { type: String, required: true },
+  target: { type: String, required: true },
+  otpHash: { type: String, required: true },
+  expiresAt: { type: Date, required: true },
+  attempts: { type: Number, default: 0 },
+  usedAt: { type: Date, default: null },
+  requestedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true }
+}, { timestamps: true });
+
+module.exports = mongoose.model('Approval', approvalSchema);
+
+========== backend/models/AuditLog.js ==========
+const mongoose = require('mongoose');
+
+const auditLogSchema = new mongoose.Schema({
+  incidentId: String,
+  actorId: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+  action: String,
+  target: String,
+  decision: String,
+  details: mongoose.Schema.Types.Mixed
+}, { timestamps: true });
+
+module.exports = mongoose.model('AuditLog', auditLogSchema);
+
+========== backend/models/User.js ==========
+const mongoose = require('mongoose');
+
+const userSchema = new mongoose.Schema({
+  name: { type: String, required: true, trim: true },
+  email: { type: String, required: true, unique: true, lowercase: true, trim: true },
+  passwordHash: { type: String, required: true },
+  role: { type: String, enum: ['Admin', 'Engineer'], default: 'Engineer' }
+}, { timestamps: true });
+
+module.exports = mongoose.model('User', userSchema);
+
+========== backend/utils/email.js ==========
+const nodemailer = require('nodemailer');
+
+async function sendApprovalEmail(to, { incidentId, action, target, otp }) {
+  if (!process.env.EMAIL_USER || !process.env.EMAIL_PASS) {
+    console.warn('Email credentials missing; approval OTP is not emailed.');
+    return false;
+  }
+
+  const transporter = nodemailer.createTransport({
+    service: 'gmail',
+    auth: { user: process.env.EMAIL_USER, pass: process.env.EMAIL_PASS }
+  });
+
+  await transporter.sendMail({
+    from: process.env.EMAIL_USER,
+    to,
+    subject: `SENTINEL X approval required GÇö ${incidentId}`,
+    text: `Approval required for ${action} on ${target}. Your one-time code is ${otp}. It expires in 5 minutes.`
+  });
+  return true;
+}
+
+module.exports = { sendApprovalEmail };
+
+========== backend/middleware/authenticate.js ==========
+
+const jwt = require('jsonwebtoken');
+const User = require('../models/User');
+
+module.exports = async function authenticate(req, res, next) {
+  try {
+    // 1. Check JWT secret configuration
+    if (!process.env.JWT_SECRET) {
+      return res.status(500).json({
+        message: 'Authentication configuration error'
+      });
+    }
+
+    // 2. Extract token from Authorization header
+    const header = req.headers.authorization || '';
+
+    if (!header.startsWith('Bearer ')) {
+      return res.status(401).json({
+        message: 'Authentication required'
+      });
+    }
+
+    const token = header.slice(7).trim();
+
+    if (!token) {
+      return res.status(401).json({
+        message: 'Token missing'
+      });
+    }
+
+    // 3. Verify JWT signature and expiry
+    const decoded = jwt.verify(token, process.env.JWT_SECRET);
+
+    // 4. Validate token user ID
+    if (!decoded.id) {
+      return res.status(401).json({
+        message: 'Invalid authentication token'
+      });
+    }
+
+    // 5. Fetch current user and role from database
+    const user = await User.findById(decoded.id)
+      .select('_id name email role');
+
+    if (!user) {
+      return res.status(401).json({
+        message: 'User account not found'
+      });
+    }
+
+    // 6. Attach verified database user to request
+    req.user = {
+      id: user.id,
+      name: user.name,
+      email: user.email,
+      role: user.role
+    };
+
+    next();
+
+  } catch (error) {
+    if (error.name === 'JsonWebTokenError' ||
+        error.name === 'TokenExpiredError') {
+      return res.status(401).json({
+        message: 'Invalid or expired token'
+      });
+    }
+
+    next(error);
+  }
+};
+
+========== backend/middleware/authorize.js ==========
+
+module.exports = (...allowedRoles) => {
+  return (req, res, next) => {
+
+    // Check whether user is authenticated
+    if (!req.user) {
+      return res.status(401).json({
+        message: 'Authentication required'
+      });
+    }
+
+    // Check user's role
+    if (!allowedRoles.includes(req.user.role)) {
+      return res.status(403).json({
+        message: 'Access denied. You do not have permission.'
+      });
+    }
+
+    // Permission granted
+    next();
+  };
+};
+
+========== backend/routes/authRoutes.js ==========
+
+const router = require('express').Router();
+const bcrypt = require('bcryptjs');
+const jwt = require('jsonwebtoken');
+const { z } = require('zod');
+
+const User = require('../models/User');
+const authenticate = require('../middleware/authenticate');
+
+// Public registration schema
+// Extra fields like role are rejected.
+const registerSchema = z.object({
+  name: z.string().trim().min(2).max(80),
+  email: z.string().trim().email(),
+  password: z.string().min(8).max(100)
+}).strict();
+
+// Login validation
+const loginSchema = z.object({
+  email: z.string().trim().email(),
+  password: z.string().min(1)
+});
+
+// REGISTER - Public users can register only as Engineer
+router.post('/register', async (req, res, next) => {
+  try {
+    const data = registerSchema.parse(req.body);
+
+    const email = data.email.toLowerCase();
+
+    const exists = await User.findOne({ email });
+
+    if (exists) {
+      return res.status(409).json({
+        message: 'Email already registered'
+      });
+    }
+
+    const passwordHash = await bcrypt.hash(data.password, 12);
+
+    const user = await User.create({
+      name: data.name,
+      email,
+      passwordHash,
+      role: 'Engineer'
+    });
+
+    res.status(201).json({
+      message: 'Engineer account registered successfully',
+      user: {
+        id: user.id,
+        name: user.name,
+        email: user.email,
+        role: user.role
+      }
+    });
+
+  } catch (error) {
+    next(error);
+  }
+});
+
+// LOGIN - Registered users only
+router.post('/login', async (req, res, next) => {
+  try {
+    const { email, password } = loginSchema.parse(req.body);
+
+    const user = await User.findOne({
+      email: email.toLowerCase()
+    });
+
+    if (!user || !(await bcrypt.compare(password, user.passwordHash))) {
+      return res.status(401).json({
+        message: 'Invalid email or password'
+      });
+    }
+
+    if (!process.env.JWT_SECRET) {
+      throw new Error('JWT_SECRET is not configured');
+    }
+
+    const token = jwt.sign(
+      {
+        id: user.id,
+        email: user.email,
+        role: user.role
+      },
+      process.env.JWT_SECRET,
+      {
+        expiresIn: process.env.JWT_EXPIRES_IN || '8h'
+      }
+    );
+
+    res.json({
+      message: 'Login successful',
+      token,
+      user: {
+        id: user.id,
+        name: user.name,
+        email: user.email,
+        role: user.role
+      }
+    });
+
+  } catch (error) {
+    next(error);
+  }
+});
+
+// GET CURRENT LOGGED-IN USER
+router.get('/me', authenticate, async (req, res, next) => {
+  try {
+    const user = await User.findById(req.user.id)
+      .select('name email role');
+
+    if (!user) {
+      return res.status(404).json({
+        message: 'User not found'
+      });
+    }
+
+    res.json({
+      message: 'User details fetched successfully',
+      user
+    });
+
+  } catch (error) {
+    next(error);
+  }
+});
+
+module.exports = router;
+
+========== backend/routes/adminRoutes.js ==========
+
+const router = require('express').Router();
+const bcrypt = require('bcryptjs');
+const { z } = require('zod');
+
+const authenticate = require('../middleware/authenticate');
+const authorize = require('../middleware/authorize');
+const User = require('../models/User');
+
+// All admin routes require login and Admin role
+router.use(authenticate);
+router.use(authorize('Admin'));
+
+// GET ALL USERS
+router.get('/users', async (req, res, next) => {
+  try {
+    const users = await User.find()
+      .select('-passwordHash')
+      .sort({ createdAt: -1 });
+
+    res.status(200).json({
+      message: 'Users fetched successfully',
+      users
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// CREATE NEW ENGINEER
+router.post('/users', async (req, res, next) => {
+  try {
+    const schema = z.object({
+      name: z.string().trim().min(2).max(80),
+      email: z.string().trim().email(),
+      password: z.string().min(8).max(100)
+    }).strict();
+
+    const data = schema.parse(req.body);
+
+    const email = data.email.toLowerCase();
+
+    // Check whether email already exists
+    const existingUser = await User.findOne({ email });
+
+    if (existingUser) {
+      return res.status(409).json({
+        message: 'Email already registered'
+      });
+    }
+
+    // Hash password
+    const passwordHash = await bcrypt.hash(data.password, 12);
+
+    // Create Engineer account only
+    const user = await User.create({
+      name: data.name,
+      email,
+      passwordHash,
+      role: 'Engineer'
+    });
+
+    res.status(201).json({
+      message: 'Engineer account created successfully',
+      user: {
+        id: user.id,
+        name: user.name,
+        email: user.email,
+        role: user.role
+      }
+    });
+
+  } catch (error) {
+    next(error);
+  }
+});
+
+module.exports = router;

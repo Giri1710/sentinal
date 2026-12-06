@@ -1,0 +1,2237 @@
+ SENTINEL X - INTEGRATION REVIEW 
+
+
+========================================
+FILE: backend/routes/recoveryRoutes.js
+========================================
+
+const router = require('express').Router();
+const crypto = require('crypto');
+const { z } = require('zod');
+
+const authenticate = require('../middleware/authenticate');
+const authorize = require('../middleware/authorize');
+
+const Incident = require('../models/Incident');
+const Approval = require('../models/Approval');
+const AuditLog = require('../models/AuditLog');
+
+const { evaluateRisk } = require('../security/trustScore');
+const { assessBlastRadius } = require('../recovery/blastRadius');
+const { executeRecovery } = require('../recovery/recoveryEngine');
+const { verifyRecovery } = require('../recovery/verification');
+const { sendApprovalEmail } = require('../utils/email');
+
+const incidentSchema = z.object({
+  incidentId: z.string().min(3),
+  service: z.string().min(1),
+  type: z.string().optional(),
+  severity: z.enum(['low', 'medium', 'high', 'critical']).optional(),
+  metrics: z.record(z.any()).optional(),
+  rootCause: z.string().optional(),
+  evidence: z.array(z.string()).optional(),
+  recommendedAction: z.string().min(1),
+  target: z.string().min(1),
+  aiConfidence: z.number().min(0).max(100).optional(),
+  serviceCriticality: z.number().min(0).max(100).optional(),
+  blastRadius: z.number().min(0).max(100).optional(),
+  dataLossPotential: z.number().min(0).max(100).optional(),
+  reversibility: z.number().min(0).max(100).optional()
+});
+
+// All routes require authentication
+router.use(authenticate);
+
+// 1. EVALUATE INCIDENT
+router.post('/evaluate', authorize('Admin', 'Engineer'), async (req, res, next) => {
+  try {
+    const incident = incidentSchema.parse(req.body);
+
+    const blast = assessBlastRadius(incident.service);
+
+    const evaluation = evaluateRisk({
+      ...incident,
+      blastRadius: incident.blastRadius ?? blast.blastRadius
+    });
+
+    const saved = await Incident.findOneAndUpdate(
+      { incidentId: incident.incidentId },
+      {
+        ...incident,
+        riskScore: evaluation.riskScore,
+        decision: evaluation.decision,
+        status: evaluation.decision
+      },
+      { upsert: true, new: true, setDefaultsOnInsert: true }
+    );
+
+    await AuditLog.create({
+      incidentId: incident.incidentId,
+      actorId: req.user.id,
+      action: 'EVALUATE',
+      target: incident.target,
+      decision: evaluation.decision,
+      details: { riskScore: evaluation.riskScore, blast }
+    });
+
+    res.json({ ...evaluation, blastRadius: blast, incident: saved });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// 2. EXECUTE RECOVERY
+router.post('/execute', authorize('Admin', 'Engineer'), async (req, res, next) => {
+  try {
+    const schema = z.object({
+      incidentId: z.string(),
+      service: z.string(),
+      recommendedAction: z.string(),
+      target: z.string(),
+      riskDecision: z.enum(['AUTO_EXECUTE', 'GUARDED_AUTO'])
+    });
+
+    const data = schema.parse(req.body);
+
+    const result = await executeRecovery(data);
+    const verification = await verifyRecovery(result);
+
+    await AuditLog.create({
+      incidentId: data.incidentId,
+      actorId: req.user.id,
+      action: data.recommendedAction,
+      target: data.target,
+      decision: verification.verified
+        ? 'SIMULATED_SUCCESS'
+        : 'VERIFICATION_FAILED',
+      details: { result, verification }
+    });
+
+    res.json({ result, verification });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// 3. REQUEST APPROVAL
+router.post('/request-approval', authorize('Admin', 'Engineer'), async (req, res, next) => {
+  try {
+    const schema = z.object({
+      incidentId: z.string(),
+      recommendedAction: z.string(),
+      target: z.string()
+    });
+
+    const data = schema.parse(req.body);
+
+    const otp = String(crypto.randomInt(100000, 1000000));
+
+    const pepper = process.env.OTP_PEPPER || process.env.JWT_SECRET;
+
+    const otpHash = crypto
+      .createHash('sha256')
+      .update(`${otp}:${pepper}`)
+      .digest('hex');
+
+    await Approval.create({
+      incidentId: data.incidentId,
+      action: data.recommendedAction,
+      target: data.target,
+      otpHash,
+      expiresAt: new Date(Date.now() + 5 * 60 * 1000),
+      requestedBy: req.user.id
+    });
+
+    const approver = process.env.APPROVER_EMAIL;
+
+    if (approver) {
+      await sendApprovalEmail(approver, {
+        incidentId: data.incidentId,
+        action: data.recommendedAction,
+        target: data.target,
+        otp
+      });
+    }
+
+    await AuditLog.create({
+      incidentId: data.incidentId,
+      actorId: req.user.id,
+      action: 'REQUEST_APPROVAL',
+      target: data.target,
+      decision: 'PENDING'
+    });
+
+    const response = {
+      message: 'Approval request created; code expires in five minutes'
+    };
+
+    if (process.env.NODE_ENV !== 'production' && !process.env.EMAIL_USER) {
+      response.demoOtp = otp;
+    }
+
+    res.status(201).json(response);
+  } catch (error) {
+    next(error);
+  }
+});
+
+// 4. APPROVE RECOVERY
+router.post('/approve', authorize('Admin'), async (req, res, next) => {
+  try {
+    const { incidentId, otp } = z.object({
+      incidentId: z.string().min(3),
+      otp: z.string().regex(/^\d{6}$/)
+    }).parse(req.body);
+
+    const approval = await Approval.findOne({
+      incidentId,
+      usedAt: null,
+      expiresAt: { $gt: new Date() },
+      attempts: { $lt: 5 }
+    }).sort({ createdAt: -1 });
+
+    if (!approval) {
+      return res.status(400).json({
+        message: 'Approval not found, expired or already used'
+      });
+    }
+
+    // DEBUG LOGS: Compare requester and approver IDs
+    console.log('---------- APPROVAL DEBUG ----------');
+    console.log('Requester ID:', approval.requestedBy.toString());
+    console.log('Approver ID:', req.user.id);
+    console.log('Approver Email:', req.user.email);
+    console.log('------------------------------------');
+
+    // Prevent self-approval
+    if (approval.requestedBy.toString() === req.user.id.toString()) {
+      return res.status(403).json({
+        message: 'You cannot approve your own recovery request'
+      });
+    }
+
+    const pepper = process.env.OTP_PEPPER || process.env.JWT_SECRET;
+
+    const submittedHash = crypto
+      .createHash('sha256')
+      .update(`${otp}:${pepper}`)
+      .digest('hex');
+
+    const match = crypto.timingSafeEqual(
+      Buffer.from(submittedHash),
+      Buffer.from(approval.otpHash)
+    );
+
+    if (!match) {
+      approval.attempts += 1;
+      await approval.save();
+
+      return res.status(400).json({
+        message: 'Invalid approval code'
+      });
+    }
+
+    approval.usedAt = new Date();
+    await approval.save();
+
+    await AuditLog.create({
+      incidentId,
+      actorId: req.user.id,
+      action: approval.action,
+      target: approval.target,
+      decision: 'APPROVED',
+      details: { approvalId: approval.id }
+    });
+
+    res.json({
+      message: 'Approval validated and recorded',
+      approved: true,
+      action: approval.action,
+      target: approval.target
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// 5. AUDIT LOGS
+router.get('/audit', authorize('Admin', 'Engineer'), async (req, res, next) => {
+  try {
+    const logs = await AuditLog.find()
+      .sort({ createdAt: -1 })
+      .limit(100);
+
+    res.json({ logs });
+  } catch (error) {
+    next(error);
+  }
+});
+
+module.exports = router;
+
+
+========================================
+FILE: backend/security/trustScore.js
+========================================
+const ACTION_DANGER = {
+  retry_operation: 10,
+  restart_service: 20,
+  scale_service: 35,
+  isolate_service: 55,
+  restore_database: 90
+};
+
+const HARD_BLOCKED = new Set([
+  'delete_database',
+  'disable_authentication',
+  'disable_security',
+  'run_shell_command',
+  'execute_command'
+]);
+
+const numberInRange = (value, fallback = 0) => {
+  const n = Number(value);
+  return Number.isFinite(n) ? Math.min(100, Math.max(0, n)) : fallback;
+};
+
+function evaluateRisk(incident) {
+  const action = incident.recommendedAction;
+  const blocked = !ACTION_DANGER.hasOwnProperty(action) || HARD_BLOCKED.has(action);
+  const D = ACTION_DANGER[action] ?? 100;
+  const C = numberInRange(incident.serviceCriticality, 50);
+  const B = numberInRange(incident.blastRadius, 50);
+  const L = numberInRange(incident.dataLossPotential, 0);
+  const V = numberInRange(incident.reversibility, 50);
+
+  const riskScore = Math.round((0.30 * D + 0.25 * C + 0.20 * B + 0.15 * L + 0.10 * V) * 100) / 100;
+  let decision = riskScore < 30 ? 'AUTO_EXECUTE' : riskScore < 60 ? 'GUARDED_AUTO' : 'HUMAN_APPROVAL';
+  const reasons = [];
+
+  if (blocked) {
+    decision = 'BLOCK';
+    reasons.push('Action is unknown or prohibited by the recovery allowlist');
+  }
+  if (incident.severity === 'critical' && decision === 'AUTO_EXECUTE') {
+    decision = 'HUMAN_APPROVAL';
+    reasons.push('Critical-severity incidents require human review');
+  }
+
+  return {
+    incidentId: incident.incidentId,
+    riskScore,
+    riskLevel: riskScore < 30 ? 'low' : riskScore < 60 ? 'medium' : 'high',
+    decision,
+    approvalRequired: decision === 'HUMAN_APPROVAL',
+    blocked,
+    reasons,
+    factors: { actionDanger: D, serviceCriticality: C, blastRadius: B, dataLossPotential: L, reversibility: V }
+  };
+}
+
+module.exports = { evaluateRisk, ACTION_DANGER, HARD_BLOCKED };
+
+
+========================================
+FILE: backend/recovery/recoveryEngine.js
+========================================
+
+const ALLOWED_ACTIONS = new Set([
+  'retry_operation',
+  'restart_service',
+  'restart',
+  'scale_service'
+]);
+
+async function executeRecovery({ recommendedAction, target, riskDecision }) {
+  if (!ALLOWED_ACTIONS.has(recommendedAction)) {
+    throw new Error('Action is not allowlisted for automatic execution');
+  }
+
+  if (!target || typeof target !== 'string') {
+    throw new Error('A valid target is required');
+  }
+
+  if (!['AUTO_EXECUTE', 'GUARDED_AUTO'].includes(riskDecision)) {
+    throw new Error('Recovery policy does not permit automatic execution');
+  }
+
+  // Safe hackathon prototype: simulate the action instead of running shell commands.
+  return {
+    executed: true,
+    simulated: true,
+    action: recommendedAction,
+    target,
+    message: `Simulated ${recommendedAction} for ${target}`,
+    completedAt: new Date().toISOString()
+  };
+}
+
+module.exports = { executeRecovery, ALLOWED_ACTIONS };
+
+
+========================================
+FILE: backend/recovery/blastRadius.js
+========================================
+// Demo dependency graph. Extend this with the team's agreed service map.
+const dependencies = {
+  'api-gateway': ['auth-service', 'payment-service', 'notification-service'],
+  'payment-service': ['auth-service'],
+  'notification-service': [],
+  'auth-service': []
+};
+
+function getAffectedServices(service) {
+  const affected = new Set();
+  for (const [dependent, deps] of Object.entries(dependencies)) {
+    if (deps.includes(service)) affected.add(dependent);
+  }
+  return [...affected];
+}
+
+function assessBlastRadius(service) {
+  const affectedServices = getAffectedServices(service);
+  return {
+    service,
+    affectedServices,
+    blastRadius: Math.min(100, affectedServices.length * 20),
+    safeForDemoRestart: affectedServices.length <= 1
+  };
+}
+
+module.exports = { assessBlastRadius, dependencies };
+
+
+========================================
+FILE: backend/recovery/verification.js
+========================================
+async function verifyRecovery(executionResult) {
+  // Replace with a real health-check adapter after the demo environment is agreed.
+  return {
+    verified: Boolean(executionResult && executionResult.executed),
+    serviceHealthy: Boolean(executionResult && executionResult.executed),
+    checkedAt: new Date().toISOString(),
+    note: 'Prototype verification: execution simulation completed'
+  };
+}
+
+module.exports = { verifyRecovery };
+
+
+========================================
+FILE: backend/models/Approval.js
+========================================
+const mongoose = require('mongoose');
+
+const approvalSchema = new mongoose.Schema({
+  incidentId: { type: String, required: true },
+  action: { type: String, required: true },
+  target: { type: String, required: true },
+  otpHash: { type: String, required: true },
+  expiresAt: { type: Date, required: true },
+  attempts: { type: Number, default: 0 },
+  usedAt: { type: Date, default: null },
+  requestedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true }
+}, { timestamps: true });
+
+module.exports = mongoose.model('Approval', approvalSchema);
+
+
+========================================
+FILE: backend/models/AuditLog.js
+========================================
+const mongoose = require('mongoose');
+
+const auditLogSchema = new mongoose.Schema({
+  incidentId: String,
+  actorId: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+  action: String,
+  target: String,
+  decision: String,
+  details: mongoose.Schema.Types.Mixed
+}, { timestamps: true });
+
+module.exports = mongoose.model('AuditLog', auditLogSchema);
+
+
+========================================
+FILE: backend/models/User.js
+========================================
+const mongoose = require('mongoose');
+
+const userSchema = new mongoose.Schema({
+  name: { type: String, required: true, trim: true },
+  email: { type: String, required: true, unique: true, lowercase: true, trim: true },
+  passwordHash: { type: String, required: true },
+  role: { type: String, enum: ['Admin', 'Engineer'], default: 'Engineer' }
+}, { timestamps: true });
+
+module.exports = mongoose.model('User', userSchema);
+
+
+========================================
+FILE: backend/utils/email.js
+========================================
+const nodemailer = require('nodemailer');
+
+async function sendApprovalEmail(to, { incidentId, action, target, otp }) {
+  if (!process.env.EMAIL_USER || !process.env.EMAIL_PASS) {
+    console.warn('Email credentials missing; approval OTP is not emailed.');
+    return false;
+  }
+
+  const transporter = nodemailer.createTransport({
+    service: 'gmail',
+    auth: { user: process.env.EMAIL_USER, pass: process.env.EMAIL_PASS }
+  });
+
+  await transporter.sendMail({
+    from: process.env.EMAIL_USER,
+    to,
+    subject: `SENTINEL X approval required GÇö ${incidentId}`,
+    text: `Approval required for ${action} on ${target}. Your one-time code is ${otp}. It expires in 5 minutes.`
+  });
+  return true;
+}
+
+module.exports = { sendApprovalEmail };
+
+
+========================================
+FILE: backend/routes/authRoutes.js
+========================================
+
+const router = require('express').Router();
+const bcrypt = require('bcryptjs');
+const jwt = require('jsonwebtoken');
+const { z } = require('zod');
+
+const User = require('../models/User');
+const authenticate = require('../middleware/authenticate');
+
+// Public registration schema
+// Extra fields like role are rejected.
+const registerSchema = z.object({
+  name: z.string().trim().min(2).max(80),
+  email: z.string().trim().email(),
+  password: z.string().min(8).max(100)
+}).strict();
+
+// Login validation
+const loginSchema = z.object({
+  email: z.string().trim().email(),
+  password: z.string().min(1)
+});
+
+// REGISTER - Public users can register only as Engineer
+router.post('/register', async (req, res, next) => {
+  try {
+    const data = registerSchema.parse(req.body);
+
+    const email = data.email.toLowerCase();
+
+    const exists = await User.findOne({ email });
+
+    if (exists) {
+      return res.status(409).json({
+        message: 'Email already registered'
+      });
+    }
+
+    const passwordHash = await bcrypt.hash(data.password, 12);
+
+    const user = await User.create({
+      name: data.name,
+      email,
+      passwordHash,
+      role: 'Engineer'
+    });
+
+    res.status(201).json({
+      message: 'Engineer account registered successfully',
+      user: {
+        id: user.id,
+        name: user.name,
+        email: user.email,
+        role: user.role
+      }
+    });
+
+  } catch (error) {
+    next(error);
+  }
+});
+
+// LOGIN - Registered users only
+router.post('/login', async (req, res, next) => {
+  try {
+    const { email, password } = loginSchema.parse(req.body);
+
+    const user = await User.findOne({
+      email: email.toLowerCase()
+    });
+
+    if (!user || !(await bcrypt.compare(password, user.passwordHash))) {
+      return res.status(401).json({
+        message: 'Invalid email or password'
+      });
+    }
+
+    if (!process.env.JWT_SECRET) {
+      throw new Error('JWT_SECRET is not configured');
+    }
+
+    const token = jwt.sign(
+      {
+        id: user.id,
+        email: user.email,
+        role: user.role
+      },
+      process.env.JWT_SECRET,
+      {
+        expiresIn: process.env.JWT_EXPIRES_IN || '8h'
+      }
+    );
+
+    res.json({
+      message: 'Login successful',
+      token,
+      user: {
+        id: user.id,
+        name: user.name,
+        email: user.email,
+        role: user.role
+      }
+    });
+
+  } catch (error) {
+    next(error);
+  }
+});
+
+// GET CURRENT LOGGED-IN USER
+router.get('/me', authenticate, async (req, res, next) => {
+  try {
+    const user = await User.findById(req.user.id)
+      .select('name email role');
+
+    if (!user) {
+      return res.status(404).json({
+        message: 'User not found'
+      });
+    }
+
+    res.json({
+      message: 'User details fetched successfully',
+      user
+    });
+
+  } catch (error) {
+    next(error);
+  }
+});
+
+module.exports = router;
+
+
+========================================
+FILE: backend/routes/adminRoutes.js
+========================================
+
+const router = require('express').Router();
+const bcrypt = require('bcryptjs');
+const { z } = require('zod');
+
+const authenticate = require('../middleware/authenticate');
+const authorize = require('../middleware/authorize');
+const User = require('../models/User');
+
+// All admin routes require login and Admin role
+router.use(authenticate);
+router.use(authorize('Admin'));
+
+// GET ALL USERS
+router.get('/users', async (req, res, next) => {
+  try {
+    const users = await User.find()
+      .select('-passwordHash')
+      .sort({ createdAt: -1 });
+
+    res.status(200).json({
+      message: 'Users fetched successfully',
+      users
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// CREATE NEW ENGINEER
+router.post('/users', async (req, res, next) => {
+  try {
+    const schema = z.object({
+      name: z.string().trim().min(2).max(80),
+      email: z.string().trim().email(),
+      password: z.string().min(8).max(100)
+    }).strict();
+
+    const data = schema.parse(req.body);
+
+    const email = data.email.toLowerCase();
+
+    // Check whether email already exists
+    const existingUser = await User.findOne({ email });
+
+    if (existingUser) {
+      return res.status(409).json({
+        message: 'Email already registered'
+      });
+    }
+
+    // Hash password
+    const passwordHash = await bcrypt.hash(data.password, 12);
+
+    // Create Engineer account only
+    const user = await User.create({
+      name: data.name,
+      email,
+      passwordHash,
+      role: 'Engineer'
+    });
+
+    res.status(201).json({
+      message: 'Engineer account created successfully',
+      user: {
+        id: user.id,
+        name: user.name,
+        email: user.email,
+        role: user.role
+      }
+    });
+
+  } catch (error) {
+    next(error);
+  }
+});
+
+module.exports = router;
+
+
+========================================
+FILE: backend/middleware/authenticate.js
+========================================
+
+const jwt = require('jsonwebtoken');
+const User = require('../models/User');
+
+module.exports = async function authenticate(req, res, next) {
+  try {
+    // 1. Check JWT secret configuration
+    if (!process.env.JWT_SECRET) {
+      return res.status(500).json({
+        message: 'Authentication configuration error'
+      });
+    }
+
+    // 2. Extract token from Authorization header
+    const header = req.headers.authorization || '';
+
+    if (!header.startsWith('Bearer ')) {
+      return res.status(401).json({
+        message: 'Authentication required'
+      });
+    }
+
+    const token = header.slice(7).trim();
+
+    if (!token) {
+      return res.status(401).json({
+        message: 'Token missing'
+      });
+    }
+
+    // 3. Verify JWT signature and expiry
+    const decoded = jwt.verify(token, process.env.JWT_SECRET);
+
+    // 4. Validate token user ID
+    if (!decoded.id) {
+      return res.status(401).json({
+        message: 'Invalid authentication token'
+      });
+    }
+
+    // 5. Fetch current user and role from database
+    const user = await User.findById(decoded.id)
+      .select('_id name email role');
+
+    if (!user) {
+      return res.status(401).json({
+        message: 'User account not found'
+      });
+    }
+
+    // 6. Attach verified database user to request
+    req.user = {
+      id: user.id,
+      name: user.name,
+      email: user.email,
+      role: user.role
+    };
+
+    next();
+
+  } catch (error) {
+    if (error.name === 'JsonWebTokenError' ||
+        error.name === 'TokenExpiredError') {
+      return res.status(401).json({
+        message: 'Invalid or expired token'
+      });
+    }
+
+    next(error);
+  }
+};
+
+
+========================================
+FILE: backend/middleware/authorize.js
+========================================
+
+module.exports = (...allowedRoles) => {
+  return (req, res, next) => {
+
+    // Check whether user is authenticated
+    if (!req.user) {
+      return res.status(401).json({
+        message: 'Authentication required'
+      });
+    }
+
+    // Check user's role
+    if (!allowedRoles.includes(req.user.role)) {
+      return res.status(403).json({
+        message: 'Access denied. You do not have permission.'
+      });
+    }
+
+    // Permission granted
+    next();
+  };
+};
+
+
+========================================
+FILE: backend/models/Incident.js
+========================================
+const mongoose = require('mongoose');
+
+const incidentSchema = new mongoose.Schema({
+  incidentId: { type: String, required: true, unique: true },
+  service: { type: String, required: true },
+  type: String,
+  severity: String,
+  metrics: mongoose.Schema.Types.Mixed,
+  rootCause: String,
+  evidence: [String],
+  recommendedAction: String,
+  target: String,
+  riskScore: Number,
+  decision: String,
+  status: { type: String, default: 'EVALUATED' }
+}, { timestamps: true });
+
+module.exports = mongoose.model('Incident', incidentSchema);
+
+
+========================================
+FILE: backend/config/db.js
+========================================
+const mongoose = require('mongoose');
+
+module.exports = async function connectDB() {
+  const uri = process.env.MONGO_URI;
+  if (!uri) throw new Error('MONGO_URI is missing in backend/.env');
+  await mongoose.connect(uri);
+  console.log('MongoDB connected');
+};
+
+
+========================================
+FILE: backend/app.js
+========================================
+
+const express = require('express');
+const cors = require('cors');
+const helmet = require('helmet');
+const rateLimit = require('express-rate-limit');
+
+const authRoutes = require('./routes/authRoutes');
+const recoveryRoutes = require('./routes/recoveryRoutes');
+const incidentRoutes = require('./routes/incidentRoutes');
+const adminRoutes = require('./routes/adminRoutes');
+
+const app = express();
+
+// Security headers
+app.use(helmet());
+
+// CORS configuration
+// Allow frontend development ports
+
+const allowedOrigins = [
+  'http://localhost:5177',
+  'http://localhost:5176',
+  'http://localhost:5174',
+  'http://localhost:5173'
+];
+
+app.use(cors({
+  origin: function (origin, callback) {
+    // Allow requests without an origin (Postman, health checks)
+    if (!origin || allowedOrigins.includes(origin)) {
+      return callback(null, true);
+    }
+
+    return callback(new Error('Not allowed by CORS'));
+  },
+  methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization']
+}));
+
+// Parse JSON requests
+app.use(express.json({ limit: '100kb' }));
+
+// Rate limiting
+app.use(rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 200,
+  standardHeaders: true,
+  legacyHeaders: false
+}));
+
+// Health check
+app.get('/health', (_req, res) => {
+  res.json({
+    status: 'ok',
+    service: 'sentinel-x-member2'
+  });
+});
+
+// Authentication routes
+app.use('/api/auth', authRoutes);
+
+// Recovery routes
+app.use('/api/recovery', recoveryRoutes);
+
+// Incident routes
+app.use('/api/incidents', incidentRoutes);
+
+// Admin routes
+app.use('/api/admin', adminRoutes);
+
+// Global error handler
+app.use((err, _req, res, _next) => {
+  console.error(err.message);
+
+  if (err.name === 'ZodError') {
+    return res.status(400).json({
+      message: 'Validation failed',
+      errors: err.issues
+    });
+  }
+
+  if (err.code === 11000) {
+    return res.status(409).json({
+      message: 'This record already exists'
+    });
+  }
+
+  res.status(err.status || 500).json({
+    message: err.status && err.status < 500
+      ? err.message
+      : 'Internal server error'
+  });
+});
+
+module.exports = app;
+
+
+========================================
+FILE: backend/server.js
+========================================
+require('dotenv').config();
+const app = require('./app');
+const connectDB = require('./config/db');
+
+const PORT = process.env.PORT || 3000;
+
+async function start() {
+  try {
+    await connectDB();
+    app.listen(PORT, () => console.log(`SENTINEL X Member 2 API running on port ${PORT}`));
+  } catch (error) {
+    console.error('Startup failed:', error.message);
+    process.exit(1);
+  }
+}
+
+start();
+
+
+========================================
+FILE: frontend/src/App.jsx
+========================================
+
+import React, { useState, useEffect, useCallback } from 'react';
+
+const API =
+  import.meta.env.VITE_API_URL || 'http://localhost:3000';
+
+export default function App() {
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+
+  const [token, setToken] = useState(
+    localStorage.getItem('sentinelToken') || ''
+  );
+
+  const [user, setUser] = useState(null);
+  const [incidents, setIncidents] = useState([]);
+  const [auditLogs, setAuditLogs] = useState([]);
+  const [result, setResult] = useState(null);
+
+  const [message, setMessage] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [loadingDashboard, setLoadingDashboard] = useState(false);
+
+  // Common API request function
+  async function apiRequest(endpoint, options = {}) {
+    const headers = {
+      'Content-Type': 'application/json',
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      ...options.headers
+    };
+
+    let response;
+
+    try {
+      response = await fetch(`${API}${endpoint}`, {
+        ...options,
+        headers
+      });
+    } catch (error) {
+      throw new Error(
+        'Cannot connect to backend. Check whether server is running on port 3000.'
+      );
+    }
+
+    const data = await response.json().catch(() => ({}));
+
+    if (!response.ok) {
+      throw new Error(data.message || 'Something went wrong');
+    }
+
+    return data;
+  }
+
+  // Load dashboard data
+  const loadDashboard = useCallback(async () => {
+    if (!token) return;
+
+    setLoadingDashboard(true);
+
+    try {
+      const [meData, incidentData, auditData] =
+        await Promise.all([
+          apiRequest('/api/auth/me'),
+          apiRequest('/api/incidents'),
+          apiRequest('/api/recovery/audit')
+        ]);
+
+      setUser(meData.user);
+      setIncidents(incidentData.incidents || []);
+      setAuditLogs(auditData.logs || []);
+
+      setMessage('Dashboard data loaded successfully');
+    } catch (error) {
+      setMessage(error.message);
+
+      if (
+        error.message.includes('token') ||
+        error.message.includes('Authentication')
+      ) {
+        logout();
+      }
+    } finally {
+      setLoadingDashboard(false);
+    }
+  }, [token]);
+
+  // Load dashboard after login
+  useEffect(() => {
+    if (token) {
+      loadDashboard();
+    }
+  }, [token, loadDashboard]);
+
+  // Login
+  async function login(event) {
+    event.preventDefault();
+
+    setBusy(true);
+    setMessage('');
+
+    try {
+      const response = await fetch(`${API}/api/auth/login`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          email,
+          password
+        })
+      });
+
+      const data = await response.json();
+
+      if (!response.ok) {
+        throw new Error(data.message || 'Login failed');
+      }
+
+      localStorage.setItem('sentinelToken', data.token);
+      setToken(data.token);
+
+      setUser(data.user);
+      setMessage('Login successful');
+
+      setPassword('');
+    } catch (error) {
+      setMessage(error.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  // Evaluate demo incident
+  async function evaluateDemo() {
+    setBusy(true);
+    setMessage('');
+    setResult(null);
+
+    const incident = {
+      incidentId: `INC-DEMO-${Date.now()}`,
+      service: 'notification-service',
+      type: 'high_cpu',
+      severity: 'high',
+
+      metrics: {
+        cpu: 95,
+        memory: 82
+      },
+
+      rootCause: 'Demo: excessive request processing',
+
+      evidence: [
+        'CPU above configured threshold',
+        'Repeated timeout errors'
+      ],
+
+      recommendedAction: 'restart_service',
+      target: 'notification-service',
+
+      serviceCriticality: 20,
+      dataLossPotential: 0,
+      reversibility: 10
+    };
+
+    try {
+      const data = await apiRequest('/api/recovery/evaluate', {
+        method: 'POST',
+        body: JSON.stringify(incident)
+      });
+
+      setResult(data);
+      setMessage('Incident evaluated successfully');
+
+      await loadDashboard();
+    } catch (error) {
+      setMessage(error.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  // Logout
+  function logout() {
+    localStorage.removeItem('sentinelToken');
+
+    setToken('');
+    setUser(null);
+    setIncidents([]);
+    setAuditLogs([]);
+    setResult(null);
+    setMessage('Logged out successfully');
+  }
+
+  return (
+    <main className="shell">
+
+      {/* HEADER */}
+      <header className="topbar">
+        <div>
+          <div className="eyebrow">
+            AUTONOMOUS INFRASTRUCTURE DEFENCE
+          </div>
+
+          <h1>
+            SENTINEL <span>X</span>
+          </h1>
+        </div>
+
+        <div className="status">
+          <i></i>
+          SECURITY & RECOVERY
+        </div>
+      </header>
+
+      {!token ? (
+
+        /* LOGIN PAGE */
+
+        <section className="panel login">
+
+          <p className="eyebrow">SECURE ACCESS</p>
+
+          <h2>Sign in to command centre</h2>
+
+          <form onSubmit={login}>
+
+            <label>
+              Email
+
+              <input
+                type="email"
+                placeholder="Enter your email"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                required
+              />
+            </label>
+
+            <label>
+              Password
+
+              <input
+                type="password"
+                placeholder="Enter your password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                required
+              />
+            </label>
+
+            <button type="submit" disabled={busy}>
+              {busy ? 'Please wait...' : 'Sign in'}
+            </button>
+
+          </form>
+
+          <p className="hint">
+            Login using your registered Engineer or Admin account.
+          </p>
+
+        </section>
+
+      ) : (
+
+        /* DASHBOARD */
+
+        <>
+
+          {/* WELCOME SECTION */}
+
+          <section className="welcome">
+
+            <div>
+              <p className="eyebrow">CONTROL PLANE</p>
+
+              <h2>Recovery Intelligence Dashboard</h2>
+
+              <p>
+                Monitor incidents, evaluate risk and manage
+                controlled infrastructure recovery.
+              </p>
+
+              {user && (
+                <p>
+                  Welcome, <strong>{user.name}</strong>
+                  {' '}({user.role})
+                </p>
+              )}
+            </div>
+
+            <div>
+              <button
+                className="secondary"
+                onClick={loadDashboard}
+                disabled={loadingDashboard}
+              >
+                {loadingDashboard ? 'Refreshing...' : 'Refresh'}
+              </button>
+
+              <button
+                className="secondary"
+                onClick={logout}
+              >
+                Sign out
+              </button>
+            </div>
+
+          </section>
+
+          {/* METRICS */}
+
+          <section className="metrics">
+
+            <article className="metric">
+              <small>TOTAL INCIDENTS</small>
+
+              <strong>{incidents.length}</strong>
+
+              <span>Recorded incidents</span>
+            </article>
+
+            <article className="metric">
+              <small>AUDIT RECORDS</small>
+
+              <strong>{auditLogs.length}</strong>
+
+              <span>Security activity records</span>
+            </article>
+
+            <article className="metric">
+              <small>USER ROLE</small>
+
+              <strong>{user?.role || 'User'}</strong>
+
+              <span>Authenticated access</span>
+            </article>
+
+          </section>
+
+          {/* INCIDENT EVALUATION */}
+
+          <section className="panel">
+
+            <div className="panel-head">
+
+              <div>
+                <p className="eyebrow">TRUST ENGINE</p>
+
+                <h2>Incident Evaluation</h2>
+              </div>
+
+              <button
+                onClick={evaluateDemo}
+                disabled={busy}
+              >
+                {busy ? 'Evaluating...' : 'Run Demo Incident'}
+              </button>
+
+            </div>
+
+            <p className="hint">
+              Evaluate a sample incident using the backend
+              TrustScore and risk-based decision engine.
+            </p>
+
+            {result && (
+
+              <div className="result">
+
+                <div className="score">
+                  <small>RISK SCORE</small>
+
+                  <strong>
+                    {result.riskScore ?? 'N/A'}
+                  </strong>
+
+                  <span>
+                    {result.riskLevel || 'Unknown'}
+                  </span>
+                </div>
+
+                <div>
+                  <small>POLICY DECISION</small>
+
+                  <h3>{result.decision || 'N/A'}</h3>
+
+                  <p>
+                    {result.approvalRequired
+                      ? 'Human approval required'
+                      : result.blocked
+                      ? 'Recovery action blocked'
+                      : 'Policy evaluation complete'}
+                  </p>
+                </div>
+
+                <div>
+                  <small>INCIDENT ID</small>
+
+                  <h3>
+                    {result.incidentId ||
+                      result.incident?.incidentId ||
+                      'Demo incident'}
+                  </h3>
+
+                  <p>
+                    Blast radius:{' '}
+                    {result.blastRadius?.blastRadius ?? 'N/A'}
+                  </p>
+                </div>
+
+                {result.reasons?.length > 0 && (
+                  <p className="warning">
+                    {result.reasons.join('; ')}
+                  </p>
+                )}
+
+              </div>
+
+            )}
+
+          </section>
+
+          {/* INCIDENT HISTORY */}
+
+          <section className="panel">
+
+            <div className="panel-head">
+              <div>
+                <p className="eyebrow">MONITORING</p>
+
+                <h2>Incident History</h2>
+              </div>
+            </div>
+
+            {incidents.length === 0 ? (
+
+              <p className="hint">
+                No incidents found.
+              </p>
+
+            ) : (
+
+              incidents.map((incident) => (
+
+                <article className="metric" key={incident._id}>
+
+                  <small>INCIDENT</small>
+
+                  <h3>
+                    {incident.incidentId}
+                  </h3>
+
+                  <p>
+                    Service: {incident.service}
+                  </p>
+
+                  <p>
+                    Severity: {incident.severity || 'N/A'}
+                  </p>
+
+                  <p>
+                    Risk Score: {incident.riskScore ?? 'N/A'}
+                  </p>
+
+                  <p>
+                    Decision: {incident.decision || 'N/A'}
+                  </p>
+
+                </article>
+
+              ))
+
+            )}
+
+          </section>
+
+          {/* AUDIT HISTORY */}
+
+          <section className="panel">
+
+            <div className="panel-head">
+              <div>
+                <p className="eyebrow">SECURITY RECORDS</p>
+
+                <h2>Audit History</h2>
+              </div>
+            </div>
+
+            {auditLogs.length === 0 ? (
+
+              <p className="hint">
+                No audit records found.
+              </p>
+
+            ) : (
+
+              auditLogs.map((log) => (
+
+                <article className="metric" key={log._id}>
+
+                  <small>AUDIT EVENT</small>
+
+                  <h3>{log.action}</h3>
+
+                  <p>
+                    Incident: {log.incidentId}
+                  </p>
+
+                  <p>
+                    Target: {log.target}
+                  </p>
+
+                  <p>
+                    Decision: {log.decision}
+                  </p>
+
+                  <p>
+                    Date: {log.createdAt
+                      ? new Date(log.createdAt).toLocaleString()
+                      : 'N/A'}
+                  </p>
+
+                </article>
+
+              ))
+
+            )}
+
+          </section>
+
+        </>
+
+      )}
+
+      {/* MESSAGE */}
+
+      {message && (
+        <div className="toast">
+          {message}
+        </div>
+      )}
+
+      {/* FOOTER */}
+
+      <footer>
+        SENTINEL X | Trust-Aware Autonomous Self-Healing Infrastructure
+      </footer>
+
+    </main>
+  );
+}
+
+
+========================================
+FILE: frontend/src/main.jsx
+========================================
+import React from 'react';
+import { createRoot } from 'react-dom/client';
+import App from './App';
+import './style.css';
+
+createRoot(document.getElementById('root')).render(
+  <React.StrictMode><App /></React.StrictMode>
+);
+
+
+========================================
+FILE: frontend/src/style.css
+========================================
+
+@import url('https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Manrope:wght@400;500;600;700;800&display=swap');
+
+:root {
+  font-family: 'Manrope', Arial, sans-serif;
+  color: #e9eef8;
+  background: #080d18;
+  font-synthesis: none;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  min-width: 320px;
+  min-height: 100vh;
+  background:
+    radial-gradient(circle at 80% 0%, #14243d 0, transparent 35%),
+    #080d18;
+}
+
+button, input {
+  font: inherit;
+}
+
+.shell {
+  max-width: 1250px;
+  margin: auto;
+  padding: 34px 28px 24px;
+}
+
+.topbar,
+.welcome,
+.panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px;
+}
+
+.topbar {
+  padding-bottom: 25px;
+  border-bottom: 1px solid #25334a;
+}
+
+.eyebrow,
+small {
+  font-family: 'DM Mono', monospace;
+  letter-spacing: .12em;
+  color: #8da5c6;
+  font-size: 11px;
+}
+
+h1 {
+  font-size: 32px;
+  letter-spacing: .08em;
+  margin: 8px 0 0;
+}
+
+h1 span {
+  color: #5de0bd;
+}
+
+.status {
+  border: 1px solid #284d50;
+  color: #9cebd9;
+  padding: 10px 15px;
+  border-radius: 30px;
+  font: 11px 'DM Mono', monospace;
+}
+
+.status i {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #5de0bd;
+  margin-right: 8px;
+  box-shadow: 0 0 12px #5de0bd;
+}
+
+.panel,
+.metric {
+  background: linear-gradient(145deg, #111d30, #0e1727);
+  border: 1px solid #26364f;
+  border-radius: 16px;
+  padding: 24px;
+  box-shadow: 0 18px 55px #0002;
+}
+
+.panel {
+  margin-bottom: 20px;
+  transition: border-color .2s, transform .2s;
+}
+
+.panel:hover,
+.metric:hover {
+  border-color: #426078;
+}
+
+.login {
+  max-width: 480px;
+  margin: 70px auto;
+}
+
+.login h2,
+.welcome h2,
+.panel h2 {
+  margin: 7px 0 18px;
+  font-size: 24px;
+}
+
+form {
+  display: grid;
+  gap: 16px;
+}
+
+label {
+  display: grid;
+  gap: 8px;
+  color: #b8c7dc;
+  font-size: 13px;
+}
+
+input {
+  width: 100%;
+  padding: 13px 14px;
+  border-radius: 9px;
+  border: 1px solid #344761;
+  background: #091321;
+  color: white;
+  font-size: 14px;
+  outline: none;
+}
+
+input:focus {
+  border-color: #54d8b7;
+  box-shadow: 0 0 0 3px #54d8b71c;
+}
+
+button {
+  border: 0;
+  border-radius: 9px;
+  background: #54d8b7;
+  color: #061a19;
+  font-weight: 800;
+  padding: 13px 18px;
+  cursor: pointer;
+  transition: .2s;
+}
+
+button:hover:not(:disabled) {
+  background: #79efd1;
+  transform: translateY(-1px);
+}
+
+button:disabled {
+  opacity: .55;
+  cursor: wait;
+}
+
+.secondary {
+  background: #24364e;
+  color: #dce8f7;
+  margin-left: 8px;
+}
+
+.welcome {
+  padding: 34px 0;
+}
+
+.welcome h2 {
+  font-size: 30px;
+  margin-bottom: 8px;
+}
+
+.welcome p:not(.eyebrow) {
+  color: #9eafc7;
+  margin: 5px 0;
+}
+
+.metrics {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 16px;
+  margin-bottom: 22px;
+}
+
+.metric {
+  padding: 20px;
+  margin-bottom: 12px;
+}
+
+.metric strong {
+  display: block;
+  font-size: 26px;
+  margin: 12px 0 5px;
+  color: #5de0bd;
+}
+
+.metric span {
+  color: #94a7c2;
+  font-size: 12px;
+}
+
+.metric h3 {
+  color: #5de0bd;
+  font-size: 17px;
+  margin: 8px 0;
+}
+
+.metric p {
+  color: #aabbd2;
+  font-size: 13px;
+  margin: 6px 0;
+  overflow-wrap: anywhere;
+}
+
+.panel-head h2 {
+  margin-bottom: 0;
+}
+
+.result {
+  display: grid;
+  grid-template-columns: 150px 1fr 1fr;
+  gap: 20px;
+  align-items: center;
+  margin-top: 24px;
+  padding: 20px;
+  background: #091422;
+  border: 1px solid #29415a;
+  border-radius: 13px;
+}
+
+.result h3 {
+  font-size: 17px;
+  margin: 8px 0;
+  overflow-wrap: anywhere;
+}
+
+.result p {
+  font-size: 12px;
+  color: #9eafc7;
+}
+
+.score strong {
+  display: block;
+  font-size: 42px;
+  color: #5de0bd;
+}
+
+.score span {
+  color: #a7bdd5;
+  text-transform: uppercase;
+  font-size: 11px;
+}
+
+.warning {
+  grid-column: 1 / -1;
+  color: #ffcc83 !important;
+}
+
+.hint {
+  color: #91a3bd;
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.toast {
+  margin: 18px 0;
+  padding: 13px 16px;
+  border: 1px solid #315c5a;
+  background: #102a2a;
+  border-radius: 9px;
+  color: #b7f4e3;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+footer {
+  text-align: center;
+  color: #657b99;
+  font: 10px 'DM Mono', monospace;
+  padding: 36px 0 8px;
+}
+
+@media (max-width: 700px) {
+  .shell {
+    padding: 22px 15px;
+  }
+
+  .metrics {
+    grid-template-columns: 1fr;
+  }
+
+  .result {
+    grid-template-columns: 1fr;
+  }
+
+  .topbar,
+  .panel-head,
+  .welcome {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+
+  .welcome > div:last-child {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .secondary {
+    margin-left: 0;
+  }
+
+  h1 {
+    font-size: 27px;
+  }
+}
+
+
+========================================
+FILE: frontend/.env.example
+========================================
+VITE_API_URL=http://localhost:3000
+
+
+========================================
+FILE: frontend/.gitignore
+========================================
+# Logs
+logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+node_modules
+dist
+dist-ssr
+*.local
+
+# Editor directories and files
+.vscode/*
+!.vscode/extensions.json
+.idea
+.DS_Store
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+
+
+========================================
+FILE: src/models/Incident.js
+========================================
+
+import mongoose from 'mongoose';
+
+const incidentSchema = new mongoose.Schema(
+  {
+    incidentId: {
+      type: String,
+      required: true,
+      unique: true,
+      index: true
+    },
+
+    service: {
+      type: String,
+      required: true,
+      index: true
+    },
+
+    type: {
+      type: String,
+      required: true,
+      index: true
+    },
+
+    severity: {
+      type: String,
+      enum: ['low', 'medium', 'high', 'critical'],
+      required: true
+    },
+
+    metrics: {
+  cpu: Number,
+  memory: Number,
+  latencyMs: Number,
+  availability: Number
+},
+
+    evidence: [String],
+
+    rootCause: {
+      type: String,
+      default: ''
+    },
+
+    aiConfidence: {
+      type: Number,
+      min: 0,
+      max: 1,
+      default: 0
+    },
+
+    investigationNotes: {
+      type: String,
+      default: ''
+    },
+
+    similarIncidentCount: {
+      type: Number,
+      default: 0
+    },
+
+    recommendedAction: {
+      type: String,
+      default: 'human_investigation'
+    },
+
+    target: String,
+
+    rationale: String,
+
+    executionAuthorized: {
+      type: Boolean,
+      default: false
+    },
+
+    status: {
+      type: String,
+      default: 'detected'
+    }
+  },
+  {
+    timestamps: true
+  }
+);
+
+export const Incident = mongoose.model('Incident', incidentSchema);
+
+
+========================================
+FILE: src/config/database.js
+========================================
+
+import mongoose from 'mongoose';
+import { env } from './env.js';
+import dns from 'node:dns';
+import { Incident } from '../models/Incident.js';
+dns.setServers(['8.8.8.8', '8.8.4.4']);
+
+export async function connectDatabase() {
+  if (!env.MONGODB_URI) {
+    console.log('[database] MONGODB_URI not set. Using in-memory demo storage.');
+    return false;
+  }
+
+  try {
+    await mongoose.connect(env.MONGODB_URI);
+    console.log('[database] Database name:', mongoose.connection.name);
+console.log('[database] Collection:', Incident.collection.name);
+    console.log('[database] MongoDB connected successfully.');
+    return true;
+  } catch (error) {
+    console.error('[database] Connection failed:', error.message);
+    throw error;
+  }
+}
+
+
+========================================
+FILE: src/config/env.js
+========================================
+import dotenv from 'dotenv';
+import { z } from 'zod';
+
+dotenv.config();
+
+const envSchema = z.object({
+  NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
+  PORT: z.coerce.number().int().positive().default(5000),
+  MONGODB_URI: z.string().optional().default(''),
+  GEMINI_API_KEY: z.string().optional().default(''),
+  GEMINI_MODEL: z.string().default('gemini-3.8-flash'),
+  CPU_ALERT_THRESHOLD: z.coerce.number().min(1).max(100).default(80)
+});
+
+const parsed = envSchema.safeParse(process.env);
+if (!parsed.success) {
+  console.error('Invalid environment configuration:', parsed.error.flatten().fieldErrors);
+  process.exit(1);
+}
+
+export const env = parsed.data;
+
+
+========================================
+FILE: src/routes/incidentRoutes.js
+========================================
+import { Router } from 'express';
+import { listIncidents } from '../services/incidentService.js';
+
+const router = Router();
+
+router.get('/', async (_req, res, next) => {
+  try {
+    const incidents = await listIncidents();
+
+    res.json({ incidents });
+  } catch (error) {
+    next(error);
+  }
+});
+
+export default router;
+
+
+========================================
+FILE: src/server.js
+========================================
+import express from 'express';
+import cors from 'cors';
+
+import { env } from './config/env.js';
+import { connectDatabase } from './config/database.js';
+
+import healthRoutes from './routes/healthRoutes.js';
+import metricsRoutes from './routes/metricsRoutes.js';
+import incidentRoutes from './routes/incidentRoutes.js';
+import agentRoutes from './routes/agentRoutes.js';
+
+import {
+  startMonitoringScheduler,
+  stopMonitoringScheduler
+} from './services/monitoringScheduler.js';
+
+const app = express();
+
+app.use(cors({ origin: true }));
+app.use(express.json({ limit: '100kb' }));
+
+app.get('/', (_req, res) => {
+  res.json({
+    name: 'SENTINEL X',
+    module: 'Member 1 - AI & Operations',
+    status: 'running'
+  });
+});
+
+app.use('/api/health', healthRoutes);
+app.use('/api/metrics', metricsRoutes);
+app.use('/api/incidents', incidentRoutes);
+app.use('/api/agents', agentRoutes);
+
+app.use((req, res) => {
+  res.status(404).json({
+    error: 'Route not found',
+    path: req.path
+  });
+});
+
+app.use((error, _req, res, _next) => {
+  console.error('[api-error]', error);
+  res.status(500).json({
+    error: 'Internal server error'
+  });
+});
+
+const server = app.listen(env.PORT, async () => {
+  console.log(
+    `[server] SENTINEL X Member 1 API running at http://localhost:${env.PORT}`
+  );
+
+  try {
+    await connectDatabase();
+  } catch (error) {
+    console.error(
+      '[database] Could not connect to MongoDB:',
+      error.message
+    );
+    console.error('[database] Server remains available in demo mode.');
+  }
+
+  // Start automatic monitoring after the server starts listening.
+  startMonitoringScheduler(10000);
+});
+
+function shutdown(signal) {
+  console.log(`[server] ${signal} received; shutting down.`);
+
+  stopMonitoringScheduler();
+
+  server.close(async () => {
+    const mongoose = await import('mongoose');
+    await mongoose.default.disconnect();
+
+    process.exit(0);
+  });
+}
+
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+
+
+========================================
+FILE: package.json
+========================================
+{
+  "name": "sentinel-x-member1",
+  "version": "1.0.0",
+  "private": true,
+  "description": "SENTINEL X Member 1 AI incident intelligence backend starter",
+  "type": "module",
+  "engines": {
+    "node": ">=26 <27"
+  },
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js",
+    "demo:incident": "node scripts/send-demo-incident.js"
+  },
+  "dependencies": {
+    "@google/genai": "^1.52.0",
+    "bcrypt": "^6.0.0",
+    "cors": "^2.8.5",
+    "dotenv": "^16.6.1",
+    "express": "^5.3.0",
+    "jsonwebtoken": "^9.0.3",
+    "mongoose": "^8.24.12",
+    "nodemailer": "^10.6.3",
+    "nodemon": "^3.1.14",
+    "prom-client": "^15.1.3",
+    "systeminformation": "^5.33.31",
+    "zod": "^4.1.12"
+  }
+}
+
+
+========================================
+FILE: .env.example
+========================================
+NODE_ENV=development
+PORT=5000
+MONGODB_URI=
+GEMINI_API_KEY=
+GEMINI_MODEL=gemini-3.8-flash
+CPU_ALERT_THRESHOLD=80
+
+
+========================================
+FILE: docker-compose.yml
+========================================
+services:
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    container_name: sentinel-prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+
+========================================
+FILE: monitoring/prometheus.yml
+========================================
+
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+scrape_configs:
+  - job_name: "sentinel-x"
+    metrics_path: "/api/metrics"
+    static_configs:
+      - targets: ["host.docker.internal:5000"]

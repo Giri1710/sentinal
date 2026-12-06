@@ -1,0 +1,447 @@
+
+
+========================================
+FILE: src/models/Incident.js
+========================================
+
+import mongoose from 'mongoose';
+
+const incidentSchema = new mongoose.Schema(
+  {
+    incidentId: {
+      type: String,
+      required: true,
+      unique: true,
+      index: true
+    },
+
+    service: {
+      type: String,
+      required: true,
+      index: true
+    },
+
+    type: {
+      type: String,
+      required: true,
+      index: true
+    },
+
+    severity: {
+      type: String,
+      enum: ['low', 'medium', 'high', 'critical'],
+      required: true
+    },
+
+    metrics: {
+  cpu: Number,
+  memory: Number,
+  latencyMs: Number,
+  availability: Number
+},
+
+    evidence: [String],
+
+    rootCause: {
+      type: String,
+      default: ''
+    },
+
+    aiConfidence: {
+      type: Number,
+      min: 0,
+      max: 1,
+      default: 0
+    },
+
+    investigationNotes: {
+      type: String,
+      default: ''
+    },
+
+    similarIncidentCount: {
+      type: Number,
+      default: 0
+    },
+
+    recommendedAction: {
+      type: String,
+      default: 'human_investigation'
+    },
+
+    target: String,
+
+    rationale: String,
+
+    executionAuthorized: {
+      type: Boolean,
+      default: false
+    },
+
+    status: {
+      type: String,
+      default: 'detected'
+    }
+  },
+  {
+    timestamps: true
+  }
+);
+
+export const Incident = mongoose.model('Incident', incidentSchema);
+
+
+========================================
+FILE: src/config/database.js
+========================================
+
+import mongoose from 'mongoose';
+import { env } from './env.js';
+import dns from 'node:dns';
+import { Incident } from '../models/Incident.js';
+dns.setServers(['8.8.8.8', '8.8.4.4']);
+
+export async function connectDatabase() {
+  if (!env.MONGODB_URI) {
+    console.log('[database] MONGODB_URI not set. Using in-memory demo storage.');
+    return false;
+  }
+
+  try {
+    await mongoose.connect(env.MONGODB_URI);
+    console.log('[database] Database name:', mongoose.connection.name);
+console.log('[database] Collection:', Incident.collection.name);
+    console.log('[database] MongoDB connected successfully.');
+    return true;
+  } catch (error) {
+    console.error('[database] Connection failed:', error.message);
+    throw error;
+  }
+}
+
+
+========================================
+FILE: src/config/env.js
+========================================
+import dotenv from 'dotenv';
+import { z } from 'zod';
+
+dotenv.config();
+
+const envSchema = z.object({
+  NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
+  PORT: z.coerce.number().int().positive().default(5000),
+  MONGODB_URI: z.string().optional().default(''),
+  GEMINI_API_KEY: z.string().optional().default(''),
+  GEMINI_MODEL: z.string().default('gemini-3.8-flash'),
+  CPU_ALERT_THRESHOLD: z.coerce.number().min(1).max(100).default(80)
+});
+
+const parsed = envSchema.safeParse(process.env);
+if (!parsed.success) {
+  console.error('Invalid environment configuration:', parsed.error.flatten().fieldErrors);
+  process.exit(1);
+}
+
+export const env = parsed.data;
+
+
+========================================
+FILE: src/routes/incidentRoutes.js
+========================================
+import { Router } from 'express';
+import { listIncidents } from '../services/incidentService.js';
+
+const router = Router();
+
+router.get('/', async (_req, res, next) => {
+  try {
+    const incidents = await listIncidents();
+
+    res.json({ incidents });
+  } catch (error) {
+    next(error);
+  }
+});
+
+export default router;
+
+
+========================================
+FILE: src/server.js
+========================================
+import express from 'express';
+import cors from 'cors';
+
+import { env } from './config/env.js';
+import { connectDatabase } from './config/database.js';
+
+import healthRoutes from './routes/healthRoutes.js';
+import metricsRoutes from './routes/metricsRoutes.js';
+import incidentRoutes from './routes/incidentRoutes.js';
+import agentRoutes from './routes/agentRoutes.js';
+
+import {
+  startMonitoringScheduler,
+  stopMonitoringScheduler
+} from './services/monitoringScheduler.js';
+
+const app = express();
+
+app.use(cors({ origin: true }));
+app.use(express.json({ limit: '100kb' }));
+
+app.get('/', (_req, res) => {
+  res.json({
+    name: 'SENTINEL X',
+    module: 'Member 1 - AI & Operations',
+    status: 'running'
+  });
+});
+
+app.use('/api/health', healthRoutes);
+app.use('/api/metrics', metricsRoutes);
+app.use('/api/incidents', incidentRoutes);
+app.use('/api/agents', agentRoutes);
+
+app.use((req, res) => {
+  res.status(404).json({
+    error: 'Route not found',
+    path: req.path
+  });
+});
+
+app.use((error, _req, res, _next) => {
+  console.error('[api-error]', error);
+  res.status(500).json({
+    error: 'Internal server error'
+  });
+});
+
+const server = app.listen(env.PORT, async () => {
+  console.log(
+    `[server] SENTINEL X Member 1 API running at http://localhost:${env.PORT}`
+  );
+
+  try {
+    await connectDatabase();
+  } catch (error) {
+    console.error(
+      '[database] Could not connect to MongoDB:',
+      error.message
+    );
+    console.error('[database] Server remains available in demo mode.');
+  }
+
+  // Start automatic monitoring after the server starts listening.
+  startMonitoringScheduler(10000);
+});
+
+function shutdown(signal) {
+  console.log(`[server] ${signal} received; shutting down.`);
+
+  stopMonitoringScheduler();
+
+  server.close(async () => {
+    const mongoose = await import('mongoose');
+    await mongoose.default.disconnect();
+
+    process.exit(0);
+  });
+}
+
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+
+
+========================================
+FILE: src/services/incidentService.js
+========================================
+import { randomUUID } from 'node:crypto';
+import mongoose from 'mongoose';
+import { Incident } from '../models/Incident.js';
+
+const demoStore = [];
+
+const inactiveStatuses = ['resolved', 'closed'];
+
+export async function findSimilarIncidents(service, type, limit = 5) {
+  if (mongoose.connection.readyState === 1) {
+    return Incident.find({ service, type })
+      .sort({ createdAt: -1 })
+      .limit(limit)
+      .lean();
+  }
+
+  return demoStore
+    .filter(item => item.service === service && item.type === type)
+    .slice(-limit)
+    .reverse();
+}
+
+export async function findActiveIncident(service, type) {
+  if (mongoose.connection.readyState === 1) {
+    return Incident.findOne({
+      service,
+      type,
+      status: { $nin: inactiveStatuses }
+    })
+      .sort({ createdAt: -1 })
+      .lean();
+  }
+
+  return demoStore.find(item =>
+    item.service === service &&
+    item.type === type &&
+    !inactiveStatuses.includes(item.status)
+  ) ?? null;
+}
+
+export async function saveIncident(data) {
+  const incidentId = `INC-${randomUUID()
+    .slice(0, 8)
+    .toUpperCase()}`;
+
+  // Do not overwrite the lifecycle status of an existing incident.
+  const { status, ...updateData } = data;
+
+  if (mongoose.connection.readyState === 1) {
+    const incident = await Incident.findOneAndUpdate(
+      {
+        service: data.service,
+        type: data.type,
+        status: { $nin: inactiveStatuses }
+      },
+      {
+        $set: updateData,
+        $setOnInsert: {
+          incidentId,
+          status: status ?? 'detected'
+        }
+      },
+      {
+        new: true,
+        upsert: true,
+        runValidators: true,
+        setDefaultsOnInsert: true
+      }
+    );
+
+    return incident;
+  }
+
+  // Demo-mode duplicate prevention.
+  const existingIndex = demoStore.findIndex(item =>
+    item.service === data.service &&
+    item.type === data.type &&
+    !inactiveStatuses.includes(item.status)
+  );
+
+  if (existingIndex !== -1) {
+    demoStore[existingIndex] = {
+      ...demoStore[existingIndex],
+      ...updateData,
+      updatedAt: new Date()
+    };
+
+    return demoStore[existingIndex];
+  }
+
+  const record = {
+    incidentId,
+    ...data,
+    status: status ?? 'detected',
+    createdAt: new Date(),
+    updatedAt: new Date()
+  };
+
+  demoStore.push(record);
+
+  return record;
+}
+
+export async function listIncidents(limit = 20) {
+  if (mongoose.connection.readyState === 1) {
+    return Incident.find()
+      .sort({ createdAt: -1 })
+      .limit(limit)
+      .lean();
+  }
+
+  return demoStore.slice(-limit).reverse();
+}
+
+
+========================================
+FILE: package.json
+========================================
+{
+  "name": "sentinel-x-member1",
+  "version": "1.0.0",
+  "private": true,
+  "description": "SENTINEL X Member 1 AI incident intelligence backend starter",
+  "type": "module",
+  "engines": {
+    "node": ">=26 <27"
+  },
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js",
+    "demo:incident": "node scripts/send-demo-incident.js"
+  },
+  "dependencies": {
+    "@google/genai": "^1.52.0",
+    "bcrypt": "^6.0.0",
+    "cors": "^2.8.5",
+    "dotenv": "^16.6.1",
+    "express": "^5.3.0",
+    "jsonwebtoken": "^9.0.3",
+    "mongoose": "^8.24.12",
+    "nodemailer": "^10.6.3",
+    "nodemon": "^3.1.14",
+    "prom-client": "^15.1.3",
+    "systeminformation": "^5.33.31",
+    "zod": "^4.1.12"
+  }
+}
+
+
+========================================
+FILE: .env.example
+========================================
+NODE_ENV=development
+PORT=5000
+MONGODB_URI=
+GEMINI_API_KEY=
+GEMINI_MODEL=gemini-3.8-flash
+CPU_ALERT_THRESHOLD=80
+
+
+========================================
+FILE: docker-compose.yml
+========================================
+services:
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    container_name: sentinel-prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+
+========================================
+FILE: monitoring/prometheus.yml
+========================================
+
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+scrape_configs:
+  - job_name: "sentinel-x"
+    metrics_path: "/api/metrics"
+    static_configs:
+      - targets: ["host.docker.internal:5000"]
